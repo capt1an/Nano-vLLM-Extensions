@@ -111,8 +111,8 @@ def main():
     for i, layer in enumerate(llm.model_runner.model.model.layers):
         handles.append(layer.register_forward_hook(capture_hook(i, 'hidden')))
         handles.append(layer.mlp.gate.register_forward_hook(capture_hook(i, 'router_logits')))
-        old = layer.mlp._forward_expert_parallel
-        layer.mlp._forward_expert_parallel = MethodType(diagnostic_wrapper(i, old), layer.mlp)
+        old = layer.mlp._forward_grouped
+        layer.mlp._forward_grouped = MethodType(diagnostic_wrapper(i, old), layer.mlp)
 
     class ForcedSampler(torch.nn.Module):
         def __init__(self, original):

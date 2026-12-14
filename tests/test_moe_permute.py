@@ -8,6 +8,21 @@ from nanovllm.layers.moe_permute import counting_sort_moe_routes
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for Triton kernels")
 class MoEPermuteTest(unittest.TestCase):
 
+    def test_capacity_plan_with_padding_remote_routes_and_dispatch_boundary(self):
+        for count in (1, 8, 31, 255, 256, 257):
+            for first, experts in ((0, 1), (3, 5), (32, 128)):
+                ids = torch.arange(count, device="cuda")
+                selected = ((ids * 7) % (experts + 3) + first - 1).view(-1, 1)
+                plan = counting_sort_moe_routes(selected, first, first + experts, capacity_buffer=True)
+                local = (selected.flatten() >= first) & (selected.flatten() < first + experts)
+                counts = torch.bincount(selected.flatten()[local] - first, minlength=experts)
+                torch.testing.assert_close(plan.expert_offsets[1:].long(), counts.cumsum(0))
+                routes = plan.sorted_route_ids[:int(local.sum())].long()
+                torch.testing.assert_close(selected.flatten()[routes], selected.flatten()[local].sort().values)
+                inverse = plan.inverse_route_ids.flatten()
+                torch.testing.assert_close(inverse[routes].long(), ids[:len(routes)])
+                self.assertTrue((inverse[~local] == -1).all())
+
     def test_counting_sort_filters_and_buckets_local_routes(self):
         selected_experts = torch.tensor(
             [[0, 2], [3, 5], [4, 2], [1, 3]],

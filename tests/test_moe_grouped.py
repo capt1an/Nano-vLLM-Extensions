@@ -48,10 +48,65 @@ def ep_worker(rank, rendezvous):
             selected = torch.randint(0, 6, (19, 2), device=rank)
             if mode == 'empty_rank':
                 selected.zero_()
-            actual = block._forward_expert_parallel(x, weights, selected)
+            actual = block._forward_grouped(x, weights, selected)
             torch.testing.assert_close(actual, reference(x, weights, selected, 0, w1, w2),
                                        atol=1e-3, rtol=0.03)
     finally:
+        destroy_model_parallel()
+        dist.destroy_process_group()
+
+
+@torch.inference_mode()
+def tp_worker(rank, rendezvous, size):
+    from nanovllm.distributed import initialize_model_parallel, destroy_model_parallel
+    torch.cuda.set_device(rank)
+    dist.init_process_group('nccl', init_method=rendezvous, rank=rank, world_size=size,
+                            timeout=timedelta(seconds=90))
+    initialize_model_parallel(size, False)
+    graph = None
+    try:
+        torch.manual_seed(17)
+        cfg = Qwen3MoeConfig(hidden_size=64, moe_intermediate_size=96,
+                             num_experts=5, num_experts_per_tok=2, hidden_act='silu')
+        block = Qwen3MoeSparseMoeBlock(cfg).to(device=rank, dtype=torch.bfloat16)
+        w1 = torch.randn(5, 192, 64, device=rank, dtype=torch.bfloat16) * 0.1
+        w2 = torch.randn(5, 64, 96, device=rank, dtype=torch.bfloat16) * 0.1
+        block.gate.weight.normal_(std=0.2)
+        for e, expert in enumerate(block.experts.values()):
+            up, down = expert.gate_up_proj.weight, expert.down_proj.weight
+            gate, value = w1[e].chunk(2, dim=0)
+            up.weight_loader(up, gate, 0)
+            up.weight_loader(up, value, 1)
+            down.weight_loader(down, w2[e])
+            torch.testing.assert_close(block.grouped_gate_up[e], torch.cat(
+                (gate.chunk(size)[rank], value.chunk(size)[rank])))
+            torch.testing.assert_close(block.grouped_down[e], w2[e].chunk(size, dim=1)[rank])
+
+        x = torch.randn(11, 64, device=rank, dtype=torch.bfloat16)
+        with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as calls:
+            block(x)
+        assert calls.call_count == int(size > 1)
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            block(x)
+        torch.cuda.current_stream().wait_stream(stream)
+        with torch.cuda.graph(graph):
+            output = block(x)
+        for _ in range(3):
+            x.normal_()
+            graph.replay()
+            weights, selected = block.gate(x).float().softmax(-1).topk(2)
+            if cfg.norm_topk_prob:
+                weights /= weights.sum(-1, keepdim=True)
+            # Full, unsharded FP32 experts use the original checkpoint layout.
+            expected = reference(x.float(), weights.to(x.dtype), selected, 0, w1.float(), w2.float())
+            relative_error = (output.float() - expected).norm() / expected.norm()
+            assert relative_error.item() < 0.01, relative_error
+    finally:
+        if graph is not None:
+            graph.reset()  # Release captured NCCL work before destroying its communicator.
         destroy_model_parallel()
         dist.destroy_process_group()
 
@@ -61,6 +116,10 @@ class DistributedGroupedMoETest(unittest.TestCase):
     def test_two_rank_ep(self):
         with tempfile.TemporaryDirectory() as directory:
             mp.spawn(ep_worker, args=('file://' + directory + '/rendezvous',), nprocs=2)
+
+    def test_two_rank_tp_checkpoint_and_graph(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mp.spawn(tp_worker, args=('file://' + directory + '/rendezvous', 2), nprocs=2)
 
 
 class PackedWeightsTest(unittest.TestCase):
@@ -90,10 +149,20 @@ class PackedWeightsTest(unittest.TestCase):
             torch.testing.assert_close(block.grouped_gate_up[e], state[f'experts.{e}.gate_up_proj.weight'].double())
         block.load_state_dict(state)
         torch.testing.assert_close(block.grouped_down[2], state['experts.2.down_proj.weight'].double())
+        assigned = {key: value + 1 for key, value in state.items()}
+        block.load_state_dict(assigned, assign=True)
+        for i, expert in enumerate(block.experts.values()):
+            self.assertTrue(expert.down_proj.weight.is_set_to(block.grouped_down[i]))
+            torch.testing.assert_close(block.grouped_down[i], assigned[f'experts.{i}.down_proj.weight'])
+            self.assertTrue(callable(expert.gate_up_proj.weight.weight_loader))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
 class GroupedMoETest(unittest.TestCase):
+    def test_single_rank_tp_uses_no_collective(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tp_worker(0, 'file://' + directory + '/rendezvous', 1)
+
     def run_case(self, dtype, tokens, hidden, intermediate, mode):
         torch.manual_seed(13)
         experts, top_k, first = 5, 3, 2

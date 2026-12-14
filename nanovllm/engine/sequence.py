@@ -77,7 +77,11 @@ class Sequence:
 
     def __init__(self, token_ids: list[int], sampling_params=SamplingParams(), *,
                  request_id: str | None = None,
-                 kv_transfer_params: KVTransferParams | None = None):
+                 kv_transfer_params: KVTransferParams | None = None,
+                 block_size: int | None = None):
+        if not token_ids:
+            raise ValueError("A nonempty prompt is required")
+        self.block_size = type(self).block_size if block_size is None else block_size
         if request_id is not None and not request_id.strip():
             raise ValueError("request_id must be nonempty")
         if kv_transfer_params is not None:
@@ -95,6 +99,8 @@ class Sequence:
         self.last_token = token_ids[-1]
         self.num_tokens = len(self.token_ids)
         self.num_prompt_tokens = len(token_ids)
+        self.prefill_end = len(token_ids)
+        self.num_kv_bypasses = 0
         self.num_cached_tokens = 0
         self.num_scheduled_tokens = 0
         self.block_table = []
@@ -108,15 +114,8 @@ class Sequence:
 
     @property
     def is_prefill(self) -> bool:
-        """True while this sequence still has un-prefilled prompt tokens.
-
-        Replaces the old mutable ``self.is_prefill = True/False`` flag with a
-        derived property so there is a single source of truth.  A sequence is
-        in the prefill phase as long as the number of tokens whose KV entries
-        have been computed (``num_cached_tokens``) is less than the full
-        prompt length.
-        """
-        return self.num_cached_tokens < self.num_prompt_tokens
+        """A preempted sequence must also rebuild KV for its generated history."""
+        return self.num_cached_tokens < self.prefill_end
 
     @property
     def num_computed_tokens(self) -> int:
@@ -131,8 +130,8 @@ class Sequence:
 
     @property
     def num_prefill_tokens_remaining(self) -> int:
-        """Prompt tokens that have not yet been prefilled."""
-        return max(0, self.num_prompt_tokens - self.num_cached_tokens)
+        """Input tokens still to compute in the current (re)prefill."""
+        return max(0, self.prefill_end - self.num_cached_tokens)
 
     # ------------------------------------------------------------------ #
     # Existing interface (unchanged)                                       #
@@ -195,6 +194,8 @@ class Sequence:
             self.temperature,
             self.max_tokens,
             self.ignore_eos,
+            self.prefill_end,
+            self.block_size,
         )
 
     def __setstate__(self, state):
@@ -212,7 +213,10 @@ class Sequence:
             self.temperature,
             self.max_tokens,
             self.ignore_eos,
+            *layout,
         ) = state
+        self.prefill_end, self.block_size = layout or (self.num_prompt_tokens, type(self).block_size)
+        self.num_kv_bypasses = 0
         if isinstance(last_state, list):
             self.token_ids = last_state
             self.last_token = self.token_ids[-1]

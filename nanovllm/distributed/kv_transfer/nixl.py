@@ -10,7 +10,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from queue import SimpleQueue
 import threading
 import time
 from urllib.request import Request, build_opener, ProxyHandler
@@ -49,7 +48,6 @@ class NixlWorkerConnector(WorkerConnector):
         self.info = None
         self._published = {}
         self._lock = threading.Lock()
-        self._released = SimpleQueue()
         self._loads = {}
         self._cancelled = set()
         self._agents = {}
@@ -106,10 +104,12 @@ class NixlWorkerConnector(WorkerConnector):
         with self._lock:
             record = self._published.get(key)
             if message['op'] == 'release':
-                if record and record['reader'] == reader:
-                    record['released'] = True
-                    self._released.put(key)
-                return {'status': 'ok'}  # Idempotent after removal.
+                if record is None or record['reader'] is None:
+                    return {'status': 'ok'}  # No outstanding lease.
+                if record['reader'] != reader:
+                    return {'status': 'error', 'message': 'Release from a different reader'}
+                record['released'] = True
+                return {'status': 'ok'}
             if message['op'] != 'acquire':
                 raise ValueError("Unknown operation")
             if record is None:
@@ -158,8 +158,10 @@ class NixlWorkerConnector(WorkerConnector):
         deadline = time.monotonic() + self.config.transfer_timeout
         while time.monotonic() < deadline:
             try:
-                self._rpc(task.remote, dict(op='release', transfer_id=task.remote.transfer_id,
-                                           reader=self.config.engine_id))
+                reply = self._rpc(task.remote, dict(op='release', transfer_id=task.remote.transfer_id,
+                                                    reader=self.config.engine_id))
+                if reply.get('status') != 'ok':
+                    raise RuntimeError(reply.get('message', 'Remote KV release was rejected'))
                 return
             except (OSError, ValueError):
                 time.sleep(0.02)
@@ -245,8 +247,6 @@ class NixlWorkerConnector(WorkerConnector):
                     else:
                         self._events.sent.add(key)
                     self._cancelled.discard(key)
-        while not self._released.empty():
-            self._released.get()
         for key, record in list(self._loads.items()):
             try:
                 if record['stage'] == 'acquire':

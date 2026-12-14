@@ -3,6 +3,7 @@
 Run: .venv/bin/python -m examples.bench_moe_grouped --tokens 32 128 512
 """
 import argparse
+from statistics import median
 
 import torch
 import torch.nn.functional as F
@@ -21,10 +22,22 @@ def main():
     parser.add_argument('--ep-size', type=int, default=2)
     parser.add_argument('--hidden', type=int, default=2048)
     parser.add_argument('--intermediate', type=int, default=768)
+    parser.add_argument('--routes-only', action='store_true', help='Time only the GPU routing plan with CUDA events')
     args = parser.parse_args()
     assert args.experts % args.ep_size == 0
     torch.manual_seed(42)
     local = args.experts // args.ep_size
+    if args.routes_only:
+        print('tokens  median_us  samples_us')
+        for tokens in args.tokens:
+            selected = torch.rand(tokens, args.experts, device='cuda').topk(8, dim=-1).indices
+            samples_ms = triton.testing.do_bench_cudagraph(
+                lambda: counting_sort_moe_routes(selected, 0, local, capacity_buffer=True),
+                rep=20, return_mode='all',
+            )
+            samples_us = [round(ms * 1000, 4) for ms in samples_ms]
+            print(f'{tokens:6d} {median(samples_us):10.4f}  {samples_us}', flush=True)
+        return
     w1 = torch.randn(local, args.intermediate * 2, args.hidden, device='cuda', dtype=torch.bfloat16) * 0.01
     w2 = torch.randn(local, args.hidden, args.intermediate, device='cuda', dtype=torch.bfloat16) * 0.01
     act = SiluAndMul()

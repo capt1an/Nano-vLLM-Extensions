@@ -8,6 +8,7 @@ from multiprocessing.shared_memory import SharedMemory
 from nanovllm.config import Config
 from nanovllm.distributed import (
     destroy_model_parallel,
+    get_tensor_parallel_group,
     get_tensor_parallel_world_size,
     initialize_model_parallel,
 )
@@ -113,7 +114,7 @@ class ModelRunner:
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
         seq_len = min(max_num_batched_tokens, max_model_len)
         num_seqs = min(max_num_batched_tokens // seq_len, self.config.max_num_seqs)
-        seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
+        seqs = [Sequence([0] * seq_len, block_size=self.block_size) for _ in range(num_seqs)]
         for seq in seqs:
             seq.num_scheduled_tokens = seq_len
         warmup_output = SchedulerOutput(
@@ -133,12 +134,19 @@ class ModelRunner:
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         tp_size = get_tensor_parallel_world_size()
         num_kv_heads = hf_config.num_key_value_heads // tp_size
-        head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
+        head_dim = getattr(hf_config, "head_dim", None) or hf_config.hidden_size // hf_config.num_attention_heads
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
-        # config.num_kvcache_blocks = 40
-        assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        if tp_size > 1:
+            # All TP workers receive the same physical block IDs from rank 0.
+            capacity = torch.tensor(config.num_kvcache_blocks, device=self.rank, dtype=torch.int64)
+            dist.all_reduce(capacity, op=dist.ReduceOp.MIN, group=get_tensor_parallel_group())
+            config.num_kvcache_blocks = capacity.item()
+        if config.num_kvcache_blocks <= 0:
+            raise ValueError("Insufficient GPU memory for a KV cache block on every rank")
+        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks,
+                                    self.block_size, num_kv_heads, head_dim,
+                                    device=self.rank, dtype=hf_config.dtype)
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
@@ -253,7 +261,7 @@ class ModelRunner:
         use_graph = (
             context.is_pure_decode
             and not self.enforce_eager
-            and input_ids.size(0) <= 512
+            and input_ids.size(0) <= self.graph_bs[-1]
         )
         if not use_graph:
             return self.model.compute_logits(self.model(input_ids, positions))
@@ -302,11 +310,11 @@ class ModelRunner:
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
         input_ids = torch.zeros(max_bs, dtype=torch.int64)
         positions = torch.zeros(max_bs, dtype=torch.int64)
-        slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
+        slot_mapping = torch.full((max_bs,), -1, dtype=torch.int32)
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        self.graph_bs = [bs for bs in (1, 2, 4, 8) if bs < max_bs] + list(range(16, max_bs, 16)) + [max_bs]
         self.graphs = {}
         self.graph_pool = None
 

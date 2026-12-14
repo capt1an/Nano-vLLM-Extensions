@@ -2,33 +2,31 @@
 <img width="300" src="assets/logo.png">
 </p>
 
-<p align="center">
-<a href="https://trendshift.io/repositories/15323" target="_blank"><img src="https://trendshift.io/api/badge/repositories/15323" alt="GeeeekExplorer%2Fnano-vllm | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
-</p>
+# Nano-vLLM Extensions
 
-# Nano-vLLM
+Inference-engine experiments built on [Nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm).
 
-A lightweight vLLM implementation built from scratch.
-
-## Key Features
-
-* 🚀 **Fast offline inference** - Comparable inference speeds to vLLM
-* 📖 **Readable codebase** - Clean implementation in ~ 1,200 lines of Python code
-* ⚡ **Optimization Suite** - Prefix caching, Tensor Parallelism, Torch compilation, CUDA graph, etc.
+* **Qwen3 MoE** supports tensor and expert parallelism, GPU routing, Triton grouped GEMM and CUDA Graph decode. On two H20-3e GPUs, the 8-token TP=2 MoE block went from 51 all-reduces to one. Median eager block time fell from 11.88 to 0.42 ms against this repository's original TP implementation. [Benchmark and reproduction](docs/moe-tp-h20.md)
+* **Continuous batching and prefix caching** share a token budget between decode and chunked prefill. The KV allocator shares active and idle prefix blocks and evicts idle cached blocks in LRU order. Under KV pressure the waiting head may be bypassed by its immediate successor once per queue stay. Set `max_kv_bypasses=0` for FIFO admission.
+* **Dense Qwen3 AWQ** runs single-GPU INT4 inference with packed weights and FP16 activations.
+* **Prefill/decode disaggregation** uses NIXL/UCX to pull KV into decoder-owned GPU blocks. [Two-GPU TP and PD comparison](docs/pd-performance-2026-09-11.md)
 
 ## Installation
 
+From this checkout, install the pinned environment. The wheel below matches Linux x86-64, Python 3.12 and the PyTorch 2.8 CUDA 12 CXX11 ABI build used for verification. Standalone MoE benchmarks can run immediately after `uv sync`.
+
 ```bash
-pip install git+https://github.com/GeeeekExplorer/nano-vllm.git
+uv sync --frozen --python 3.12
+uv pip install 'https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl'
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
 ## Model Download
 
-To download the model weights manually, use the following command:
+To download a dense checkpoint for the example, run
+
 ```bash
-huggingface-cli download --resume-download Qwen/Qwen3-0.6B \
-  --local-dir ~/huggingface/Qwen3-0.6B/ \
-  --local-dir-use-symlinks False
+.venv/bin/hf download Qwen/Qwen3-0.6B --local-dir ~/huggingface/Qwen3-0.6B
 ```
 
 ## Quick Start
@@ -43,9 +41,9 @@ outputs = llm.generate(prompts, sampling_params)
 outputs[0]["text"]
 ```
 
-## Benchmark
+## Upstream laptop benchmark
 
-See `bench.py` for benchmark.
+The following figures are historical Nano-vLLM results on a laptop GPU. The fork's H20 measurements use the MoE block benchmark linked above.
 
 **Test Configuration:**
 - Hardware: RTX 4070 Laptop (8GB)
@@ -61,10 +59,7 @@ See `bench.py` for benchmark.
 | Nano-vLLM      | 133,966     | 93.41    | 1434.13               |
 
 
-## Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=GeeeekExplorer/nano-vllm&type=Date)](https://www.star-history.com/#GeeeekExplorer/nano-vllm&Date)
-### Qwen3 AWQ inference
+## Qwen3 AWQ inference
 
 Dense Qwen3 AWQ checkpoints are detected from `quantization_config`. The initial
 implementation supports AWQ GEMM INT4, group size 128, asymmetric zero points,
@@ -87,7 +82,7 @@ with no tuned prefill/decode kernel selection. GPU tests compare against a
 PyTorch dequantization reference and exercise CUDA Graph replay. The example
 runs two short prompts; it is not a model-quality or performance benchmark.
 
-### Experimental scheduled prefill/decode disaggregation
+## Experimental scheduled prefill/decode disaggregation
 
 Two independent `LLMEngine` instances each own a Scheduler, BlockManager and
 ModelRunner. P schedules chunked prefill; D reserves local blocks and waits in
@@ -129,7 +124,7 @@ PYTHONPATH=. python tests/pd_tensor_smoke.py
 python -m unittest discover -s tests -v
 ```
 
-#### Engine API and ownership
+### Engine API and ownership
 
 Configure each engine using `PDConfig("prefill"/"decode", port=...)` in
 `Config.pd_config`; `None` preserves ordinary inference. Engine IDs are generated
@@ -159,7 +154,7 @@ in-flight records survive per-step metadata clearing. `ConnectorOutput` carries
 terminal events. Sequence pickle remains a compact TP execution snapshot, not
 a complete scheduler checkpoint or the cross-engine request protocol.
 
-#### Failure and shutdown behavior
+### Failure and shutdown behavior
 
 P publishes KV only after producer writes complete. A consumer acquires one
 read lease, imports the remote registration, reads the mapped valid token
@@ -177,8 +172,10 @@ rather than unregistering active memory. This is not a crash-recovery protocol.
 No layerwise pipeline, remote prefix reuse, heterogeneous parallelism or
 throughput improvement is claimed.
 
-On the tested environment (NIXL 0.10.1 / nixl-cu12 1.4.1), UCX emits a
-`cuDevicePrimaryCtxGetState ... error code 4` message during process teardown.
-Exact tensor checks and generation comparisons pass, but this
-teardown diagnostic has not been eliminated. Reduced-precision inference can
-also produce the existing TorchDynamo recompilation-limit diagnostic.
+With the default UCX configuration on H20-3e (NIXL 0.10.1 / nixl-cu12 1.4.1),
+the tensor smoke and 320-transfer reuse tests pass, then UCX emits
+`cuDevicePrimaryCtxGetState ... error code 4` during process teardown.
+Setting `UCX_CUDA_IPC_CACHE=n` for both workers disables the remote IPC handle
+cache. Both tests then exited cleanly. Transfer latency with this setting is
+unmeasured. Reduced-precision inference can also produce a TorchDynamo
+recompilation-limit diagnostic.

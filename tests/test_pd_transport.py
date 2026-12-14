@@ -1,7 +1,7 @@
 """Protect lease safety without requiring NIXL or a GPU."""
-from queue import SimpleQueue
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from nanovllm.distributed.kv_transfer import ConnectorOutput, KVTransferParams
@@ -12,7 +12,6 @@ class LeaseTest(unittest.TestCase):
     def worker(self):
         worker = object.__new__(NixlWorkerConnector)
         worker._lock = threading.Lock()
-        worker._released = SimpleQueue()
         worker._published = {}
         worker._loads = {}
         worker._cancelled = set()
@@ -44,12 +43,20 @@ class LeaseTest(unittest.TestCase):
         worker = self.worker()
         self.acquire(worker)
         self.assertEqual(self.acquire(worker, 'other')['status'], 'error')
-        worker._control(dict(op='release', transfer_id='xfer', reader='other'))
+        reply = worker._control(dict(op='release', transfer_id='xfer', reader='other'))
+        self.assertEqual(reply['status'], 'error')
         self.assertIn('xfer', worker._published)
         worker._control(dict(op='release', transfer_id='xfer', reader='d'))
         self.assertEqual(worker.get_finished().sent, {'xfer'})
         worker._control(dict(op='release', transfer_id='xfer', reader='d'))
         self.assertFalse(worker.get_finished().sent)
+
+    def test_negative_release_ack_is_a_transfer_failure(self):
+        worker = self.worker()
+        worker.config = SimpleNamespace(transfer_timeout=2, engine_id='d')
+        worker._rpc = Mock(return_value=dict(status='error', message='Release from a different reader'))
+        with self.assertRaisesRegex(RuntimeError, 'different reader'):
+            worker._ack(SimpleNamespace(remote=worker._published['xfer']['params']))
 
     def test_unclaimed_blocks_expire_and_mismatch_cannot_claim(self):
         worker = self.worker()

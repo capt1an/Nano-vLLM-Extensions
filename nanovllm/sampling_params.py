@@ -8,4 +8,6 @@ class SamplingParams:
     ignore_eos: bool = False
 
     def __post_init__(self):
+        if self.max_tokens < 1:
+            raise ValueError("max_tokens must be positive")
         assert self.temperature > 1e-10, "greedy sampling is not permitted"

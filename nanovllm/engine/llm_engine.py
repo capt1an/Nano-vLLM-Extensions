@@ -19,7 +19,6 @@ class LLMEngine:
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
         self.config = config
-        Sequence.block_size = config.kvcache_block_size
         self.ps = []
         self.events = []
         ctx = mp.get_context("spawn")
@@ -50,7 +49,7 @@ class LLMEngine:
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params, request_id=request_id,
-                       kv_transfer_params=kv_transfer_params)
+                       kv_transfer_params=kv_transfer_params, block_size=self.config.kvcache_block_size)
         self.scheduler.add(seq)
         return seq.request_id
 
@@ -89,9 +88,11 @@ class LLMEngine:
     ) -> list[str]:
         if self.config.pd_config:
             raise ValueError("PD engines require add_request/step and handoff routing; see examples/qwen3_pd.py")
-        pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
+        if len(prompts) != len(sampling_params):
+            raise ValueError("Expected one set of sampling parameters per prompt")
+        pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         for prompt, sp in zip(prompts, sampling_params):
             self.add_request(prompt, sp)
         outputs = {}

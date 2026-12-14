@@ -16,11 +16,13 @@ class Scheduler:
         self.block_size = config.kvcache_block_size
         self.enable_continuous_batching = config.enable_continuous_batching
         self.enable_chunked_prefill = config.enable_chunked_prefill
+        self.max_kv_bypasses = getattr(config, "max_kv_bypasses", 1)
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.pd_config = config.pd_config
         self.max_model_len = config.max_model_len
+        self.context_capacity = min(config.max_model_len, config.num_kvcache_blocks * self.block_size)
         self.connector = PullSchedulerConnector(config.pd_config) if config.pd_config else None
         self.requests = {}
         self.remote_waiting = {}
@@ -52,6 +54,8 @@ class Scheduler:
             self.requests[seq.request_id] = seq
             if decode:
                 self._seen_transfer_ids.add(seq.kv_transfer_params.transfer_id)
+        elif seq.num_prompt_tokens > self.context_capacity:
+            raise ValueError("Prompt exceeds model length or KV capacity")
         self.waiting.append(seq)
 
     # ------------------------------------------------------------------ #
@@ -178,78 +182,55 @@ class Scheduler:
     def _schedule_continuous_batching(self) -> SchedulerOutput:
         prefill_seqs: list[Sequence] = []
         decode_seqs: list[Sequence] = []
-        num_batched_tokens = 0
+        budget = self.max_num_batched_tokens
+        scheduled = []
 
-        # ── Phase 1: decode（running 队列，优先保障 ITL）──────────────────────
-        decode_scheduled: list[Sequence] = []
-        not_scheduled: list[Sequence] = []
-        while self.running:
+        # Running decodes precede the single partial prefill: a partial chunk
+        # consumes the remaining token budget, so it is always admitted last.
+        # Preempt only unscheduled requests; their KV may fund the current step.
+        while self.running and budget and len(scheduled) < self.max_num_seqs:
             seq = self.running.popleft()
-            if len(decode_scheduled) + len(prefill_seqs) >= self.max_num_seqs:
-                not_scheduled.append(seq)
-                continue
-            if num_batched_tokens >= self.max_num_batched_tokens:
-                not_scheduled.append(seq)
-                continue
-
             if seq.is_prefill:
-                # 仍在 chunked prefill 中：继续推进剩余 prompt tokens
-                remaining = self.max_num_batched_tokens - num_batched_tokens
-                num_tokens_needed = seq.num_prefill_tokens_remaining
-                seq.num_scheduled_tokens = min(num_tokens_needed, remaining)
-                num_batched_tokens += seq.num_scheduled_tokens
+                seq.num_scheduled_tokens = min(seq.num_prefill_tokens_remaining, budget)
                 prefill_seqs.append(seq)
-                decode_scheduled.append(seq)   # 占 seq 槽位
             else:
-                # 正常 decode
-                while not self.block_manager.can_append(seq):
-                    if self.running:
-                        self.preempt(self.running.pop())
-                    else:
-                        self.preempt(seq)
-                        seq = None
-                        break
-                if seq is None:
+                while not self.block_manager.can_append(seq) and self.running:
+                    self.preempt(self.running.pop())
+                if not self.block_manager.can_append(seq):
+                    self.preempt(seq)
                     break
-                seq.num_scheduled_tokens = 1
                 self.block_manager.may_append(seq)
-                num_batched_tokens += 1
+                seq.num_scheduled_tokens = 1
                 decode_seqs.append(seq)
-                decode_scheduled.append(seq)
+            budget -= seq.num_scheduled_tokens
+            scheduled.append(seq)
+        self.running.extendleft(reversed(scheduled))
 
-        # 未调度的 seq 放回队头，保持顺序
-        self.running.extendleft(reversed(not_scheduled))
-        self.running.extendleft(reversed(decode_scheduled))
-
-        # ── Phase 2: prefill（waiting 队列，用剩余 budget）───────────────────
-        while self.waiting:
-            remaining = self.max_num_batched_tokens - num_batched_tokens
-            if remaining == 0:
-                break
-            if len(prefill_seqs) + len(decode_seqs) >= self.max_num_seqs:
-                break
-
-            seq = self.waiting[0]
-
-            if not seq.block_table:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
-                # print(" num cached blocks: ", num_cached_blocks)
-                if num_cached_blocks == -1:
+        while self.waiting and budget and len(self.running) < self.max_num_seqs:
+            head = self.waiting[0]
+            seq = head
+            hits = self.block_manager.can_allocate(head)
+            if hits < 0:
+                if head.num_kv_bypasses >= self.max_kv_bypasses or len(self.waiting) < 2:
                     break
-                num_tokens_needed = seq.num_tokens - num_cached_blocks * self.block_size
+                seq = self.waiting[1]
+                hits = self.block_manager.can_allocate(seq)
+                if hits < 0:
+                    break
+
+            needed = seq.prefill_end - hits * self.block_size
+            if not self._prefill_fits(seq, needed, budget):
+                break
+
+            self.block_manager.allocate(seq, hits)
+            if seq is head:
+                self.waiting.popleft()
             else:
-                num_tokens_needed = seq.num_prefill_tokens_remaining
-
-            if not seq.block_table:
-                self.block_manager.allocate(seq, num_cached_blocks)
-
-            seq.num_scheduled_tokens = min(num_tokens_needed, remaining)
-            num_batched_tokens += seq.num_scheduled_tokens
-
-            # 不管本 chunk 是否结束 prefill，都先移入 running
-            # is_prefill 会在 postprocess 后自动由 num_cached_tokens 推导
+                del self.waiting[1]
+                head.num_kv_bypasses += 1
+            seq.num_scheduled_tokens = min(needed, budget)
+            budget -= seq.num_scheduled_tokens
             seq.status = SequenceStatus.RUNNING
-            self.waiting.popleft()
             self.running.append(seq)
             prefill_seqs.append(seq)
 
@@ -261,12 +242,27 @@ class Scheduler:
             )
 
         all_seqs = prefill_seqs + decode_seqs
-        # self.block_manager.print_status()
         return SchedulerOutput(
             seqs=all_seqs,
             num_prefill_seqs=len(prefill_seqs),
             num_prefill_tokens=sum(s.num_scheduled_tokens for s in prefill_seqs),
         )
+
+    def _prefill_fits(self, seq, needed, budget):
+        if needed <= budget or self.enable_chunked_prefill:
+            return True
+        if needed > self.max_num_batched_tokens:
+            # Generated history can outgrow a full batch and still needs replay.
+            if seq.num_completion_tokens:
+                return True
+            if not self.running:
+                # All earlier work has drained, so no new cache hit can make
+                # this prompt runnable. Leave subsequent requests serviceable.
+                self.waiting.remove(seq)
+                seq.status = SequenceStatus.FINISHED
+                raise ValueError(f"Request {seq.request_id} needs {needed} uncached prompt tokens "
+                                 f"with chunking disabled and budget {self.max_num_batched_tokens}")
+        return False
 
     # ------------------------------------------------------------------ #
     # Legacy scheduling (original nano-vllm behaviour)                     #
@@ -294,7 +290,7 @@ class Scheduler:
         num_batched_tokens = 0
 
         # ── prefill ──────────────────────────────────────────────────────
-        while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
+        while self.waiting and len(self.running) < self.max_num_seqs and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining == 0:
@@ -309,14 +305,10 @@ class Scheduler:
                 num_tokens_needed = seq.num_tokens - seq.num_cached_tokens
 
             # Chunked-prefill policy for legacy mode
-            if self.enable_chunked_prefill:
-                # Original behaviour: only the first seq may be partially filled
-                if remaining < num_tokens_needed and scheduled_seqs:
-                    break
-            else:
-                # Strict: every seq must fit entirely
-                if remaining < num_tokens_needed:
-                    break
+            if remaining < num_tokens_needed and scheduled_seqs:
+                break
+            if not self._prefill_fits(seq, num_tokens_needed, remaining):
+                break
 
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
@@ -341,7 +333,7 @@ class Scheduler:
             )
 
         # ── decode ───────────────────────────────────────────────────────
-        while self.running and len(scheduled_seqs) < self.max_num_seqs:
+        while self.running and len(scheduled_seqs) < min(self.max_num_seqs, self.max_num_batched_tokens):
             seq = self.running.popleft()
             while not self.block_manager.can_append(seq):
                 if self.running:
@@ -373,7 +365,8 @@ class Scheduler:
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
-        seq.num_cached_tokens = 0
+        seq.prefill_end = len(seq)
+        seq.num_kv_bypasses = 0
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
 
@@ -413,6 +406,7 @@ class Scheduler:
             if (
                 (not seq.ignore_eos and token_id == self.eos)
                 or seq.num_completion_tokens == seq.max_tokens
+                or seq.num_cached_tokens == self.context_capacity
             ):
                 seq.status = SequenceStatus.FINISHED
                 # print("触发deallocate!")
