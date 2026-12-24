@@ -5,7 +5,7 @@ from itertools import count
 from uuid import uuid4
 
 from nanovllm.sampling_params import SamplingParams
-from nanovllm.distributed.kv_transfer.metadata import ConnectorMetadata, KVTransferParams
+from nanovllm.distributed.kv_transfer.metadata import ConnectorMetadata, KVTransferParams, prompt_digest
 
 
 class SequenceStatus(Enum):
@@ -89,6 +89,9 @@ class Sequence:
                 raise ValueError("PD handoff must cover the full prompt")
             if kv_transfer_params.block_size != self.block_size:
                 raise ValueError("PD handoff block_size must match the local block_size")
+            digest = kv_transfer_params.prompt_digest
+            if digest is not None and digest != prompt_digest(token_ids):
+                raise ValueError("PD handoff does not match the prompt tokens")
         self.seq_id = next(Sequence.counter)
         # seq_id retains local output ordering; request_id identifies this request
         # across control messages. Transfer attempts have their own transfer_id.

@@ -70,6 +70,33 @@ class Scheduler:
         else:
             return self._schedule_legacy()
 
+    def _reuse_pd_prefix(self, seq: Sequence) -> bool:
+        # An old handoff only describes lengths. Never mix its KV with a
+        # token-keyed prefix or publish the imported blocks under that key.
+        remote = seq.kv_transfer_params
+        return self.pd_config.enable_prefix_caching and (remote is None or remote.prompt_digest is not None)
+
+    def _cache_computed_blocks(self, seq: Sequence) -> bool:
+        if not self.connector:
+            return True
+        if self.pd_config.role == PDRole.DECODE:
+            # The received prompt was indexed on transfer completion. Its
+            # one-token replay for logits must not republish a shared block.
+            if seq.is_prefill or not self.pd_config.enable_decode_history_caching:
+                return False
+        return self._reuse_pd_prefix(seq)
+
+    def _reuse_decode_tail(self, seq: Sequence) -> bool:
+        return (self.pd_config.role == PDRole.DECODE
+                and self.pd_config.enable_decode_history_caching
+                and self.pd_config.enable_partial_block_reuse
+                and self._reuse_pd_prefix(seq))
+
+    def _finish_pd_prefill(self, seq: Sequence):
+        seq.status = SequenceStatus.FINISHED
+        _, handoff = self.connector.request_finished(seq, tuple(seq.block_table))
+        self.handoffs.append((seq.request_id, handoff))
+
     def _schedule_pd(self):
         # Reserve full footprints at admission: PD never preempts into a local
         # prompt recomputation. Scan waiting requests so one large request does
@@ -82,14 +109,18 @@ class Scheduler:
             is_decode = self.pd_config.role == PDRole.DECODE
             total = seq.num_prompt_tokens + (seq.max_tokens if is_decode else 0)
             count = (total + self.block_size - 1) // self.block_size
-            if not self.block_manager.allocate_exclusive(seq, count):
+            if not self.block_manager.allocate_pd(seq, count, reuse_prefix=self._reuse_pd_prefix(seq),
+                                                  reuse_partial=self._reuse_decode_tail(seq)):
                 self.waiting.append(seq)
                 continue
             if is_decode:
-                tokens, _ = self.connector.get_num_new_matched_tokens(seq, 0)
+                tokens, _ = self.connector.get_num_new_matched_tokens(seq, seq.num_cached_tokens)
                 seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
                 self.remote_waiting[seq.request_id] = seq
                 self.connector.update_state_after_alloc(seq, tuple(seq.block_table), tokens)
+            elif not seq.is_prefill:
+                # Full aligned hit. Publish another lease without a forward pass.
+                self._finish_pd_prefill(seq)
             else:
                 seq.status = SequenceStatus.RUNNING
                 self.running.append(seq)
@@ -133,6 +164,8 @@ class Scheduler:
                 continue
             if transfer_id in output.received and request_id not in self.cancelled:
                 self.remote_waiting.pop(request_id, None)
+                if self._reuse_pd_prefix(seq):
+                    self.block_manager.hash_blocks(seq, end_token=seq.num_prompt_tokens)
                 # Full prompt KV has no logits. Recompute its last token on D.
                 seq.num_cached_tokens = seq.num_prompt_tokens - 1
                 seq.status = SequenceStatus.RUNNING
@@ -143,12 +176,12 @@ class Scheduler:
                 self._release_pd(seq)
         self.connector.update_connector_output(output)
 
-    def _release_pd(self, seq):
+    def _release_pd(self, seq, *, cache_decode_tail=False):
         self.remote_waiting.pop(seq.request_id, None)
         self.requests.pop(seq.request_id, None)
         self.cancelled.discard(seq.request_id)
         seq.status = SequenceStatus.FINISHED
-        self.block_manager.deallocate(seq)
+        self.block_manager.deallocate(seq, cache_decode_tail=cache_decode_tail)
 
     def cancel_request(self, request_id):
         if not self.connector:
@@ -385,8 +418,11 @@ class Scheduler:
             token is meaningless and will be discarded – only the KV cache
             accounting matters.
         """
+        pd_prefill = self.connector and self.pd_config.role == PDRole.PREFILL
         for seq, token_id in zip(output.seqs, token_ids):
-            if not self.connector:
+            # Publish the inputs of the completed forward, before appending
+            # the sampled token (which has no KV yet).
+            if self._cache_computed_blocks(seq):
                 self.block_manager.hash_blocks(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
@@ -395,11 +431,9 @@ class Scheduler:
             if seq.is_prefill:
                 continue
 
-            if self.connector and self.pd_config.role == PDRole.PREFILL:
+            if pd_prefill:
                 self.running.remove(seq)
-                seq.status = SequenceStatus.FINISHED
-                _, handoff = self.connector.request_finished(seq, tuple(seq.block_table))
-                self.handoffs.append((seq.request_id, handoff))
+                self._finish_pd_prefill(seq)
                 continue
 
             seq.append_token(token_id)
@@ -409,9 +443,8 @@ class Scheduler:
                 or seq.num_cached_tokens == self.context_capacity
             ):
                 seq.status = SequenceStatus.FINISHED
-                # print("触发deallocate!")
                 if self.connector:
-                    self._release_pd(seq)
+                    self._release_pd(seq, cache_decode_tail=self._reuse_decode_tail(seq))
                 else:
                     self.block_manager.deallocate(seq)
                 # running.remove is O(n) but the list is short in practice.

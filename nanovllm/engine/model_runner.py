@@ -197,6 +197,13 @@ class ModelRunner:
             if seqlen_k > seqlen_q:   # 有 prefix cache，需要 block_tables
                 need_prefix_bt = True
 
+            if seq.kv_transfer_params is not None and self.config.pd_config.enable_prefix_caching:
+                # D replays one query for logits. Its final KV slot is already
+                # valid whether the prompt ends on a block boundary or not.
+                assert seqlen_q == 1 and end == seq.num_prompt_tokens
+                prefill_slots.append(-1)
+                continue
+
             start_block = start // self.block_size
             end_block   = (end + self.block_size - 1) // self.block_size
             for i in range(start_block, end_block):
