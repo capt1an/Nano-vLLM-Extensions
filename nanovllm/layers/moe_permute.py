@@ -18,6 +18,26 @@ class MoERoutingPlan:
 
 
 @triton.jit
+def _small_route_plan(EXPERTS, SORTED, OFFSETS, INVERSE,
+                      num_routes, FIRST: tl.constexpr, E: tl.constexpr,
+                      R: tl.constexpr, BINS: tl.constexpr):
+    # All routes for a small decode batch fit in one CTA. The extra histogram
+    # bin holds remote and padding lanes; local keys sort ahead of both.
+    row = tl.arange(0, R)
+    expert = tl.load(EXPERTS + row, row < num_routes, other=FIRST + E) - FIRST
+    bucket = tl.where((expert >= 0) & (expert < E), expert, E).to(tl.int32)
+    keys = tl.sort(bucket * R + row)
+    route = keys % R
+    tl.store(SORTED + row, route, row < num_routes)
+    tl.store(INVERSE + route, tl.where(keys // R < E, row, -1), route < num_routes)
+
+    bins = tl.arange(0, BINS)
+    counts = tl.histogram(bucket, BINS)
+    # Exclusive offsets through bin E include the total number of local routes.
+    tl.store(OFFSETS + bins, tl.cumsum(counts, 0) - counts, bins <= E)
+
+
+@triton.jit
 def _count_expert_routes_kernel(
     expert_ids_ptr,
     expert_counts_ptr,
@@ -112,13 +132,13 @@ def counting_sort_moe_routes(
     *,
     capacity_buffer: bool = False,
 ) -> MoERoutingPlan:
-    """Bucket top-k routes by their local expert without a comparison sort.
+    """Bucket top-k routes by local expert on the GPU.
 
     Route ids index the flattened ``[num_tokens, top_k]`` routing tensors. The
-    returned route order is expert-major but intentionally unstable within an
-    expert; expert GEMMs do not depend on ordering within a bucket.
-    With capacity_buffer=True, allocate T*K entries without a host count read;
-    only the prefix ending at expert_offsets[-1] is valid.
+    returned route order is expert-major. Ordering within a bucket can vary.
+    Capacity mode allocates T*K entries without a host count read. Only the
+    prefix ending at expert_offsets[-1] is valid. Small capacity-mode batches
+    use a single-CTA sort, histogram and scan.
     """
     if not selected_experts.is_cuda:
         raise ValueError("selected_experts must be a CUDA tensor")
@@ -134,28 +154,33 @@ def counting_sort_moe_routes(
     num_local_experts = last_expert_id - first_expert_id
     device = selected_experts.device
 
-    expert_counts = torch.zeros(num_local_experts, dtype=torch.int32, device=device)
     expert_offsets = torch.empty(
         num_local_experts + 1,
         dtype=torch.int32,
         device=device,
     )
-    # scatter 只写本地路由，其他位置保留 -1。
-    inverse_route_ids = torch.full(
-        (num_routes,),
-        -1,
-        dtype=torch.int32,
-        device=device,
-    )
+    inverse_route_ids = torch.empty_like(selected_experts, dtype=torch.int32)
 
     if num_routes == 0:
         expert_offsets.zero_()
         return MoERoutingPlan(
             sorted_route_ids=torch.empty(0, dtype=torch.int32, device=device),
             expert_offsets=expert_offsets,
-            inverse_route_ids=inverse_route_ids.view_as(selected_experts),
+            inverse_route_ids=inverse_route_ids,
         )
 
+    if num_local_experts > 1024:
+        raise ValueError("counting-sort scan supports at most 1024 local experts")
+    if capacity_buffer and num_routes <= 256 and num_local_experts <= 256:
+        sorted_route_ids = torch.empty(num_routes, dtype=torch.int32, device=device)
+        _small_route_plan[(1,)](selected_experts, sorted_route_ids, expert_offsets,
+                                inverse_route_ids, num_routes, first_expert_id, num_local_experts,
+                                max(2, triton.next_power_of_2(num_routes)),
+                                triton.next_power_of_2(num_local_experts + 1))
+        return MoERoutingPlan(sorted_route_ids, expert_offsets, inverse_route_ids)
+
+    expert_counts = torch.zeros(num_local_experts, dtype=torch.int32, device=device)
+    inverse_route_ids.fill_(-1)  # The scatter only writes local routes.
     # 第 1 步：遍历 T*K 条路由，统计各本地专家的路由数。
     route_block_size = 256
     route_grid = (triton.cdiv(num_routes, route_block_size),)
@@ -170,8 +195,6 @@ def counting_sort_moe_routes(
 
     # 第 2 步：对计数做排他前缀和，得到各专家桶的边界。
     scan_block_size = triton.next_power_of_2(num_local_experts)
-    if scan_block_size > 1024:
-        raise ValueError("counting-sort scan supports at most 1024 local experts")
     _exclusive_scan_expert_counts_kernel[(1,)](
         expert_counts,
         expert_offsets,
@@ -179,9 +202,8 @@ def counting_sort_moe_routes(
         BLOCK_SIZE=scan_block_size,
     )
 
-    # .item() 将 GPU 上的本地路由总数读到 CPU，会发生主机同步，
-    # 随后按准确大小分配索引数组；若后续支持容量缓冲区，可考虑避免此同步。
-    # EP grouped GEMM 使用容量模式，后续 kernel 根据 GPU offsets 屏蔽无效尾部。
+    # 精确分配需要把本地路由数读回 CPU。TP 和 EP 的 grouped GEMM 使用
+    # 容量模式，后续 kernel 根据 GPU 上的 offsets 屏蔽无效尾部。
     num_local_routes = num_routes if capacity_buffer else int(expert_offsets[-1].item())
     sorted_route_ids = torch.empty(
         num_local_routes,
@@ -205,5 +227,5 @@ def counting_sort_moe_routes(
     return MoERoutingPlan(
         sorted_route_ids=sorted_route_ids,
         expert_offsets=expert_offsets,
-        inverse_route_ids=inverse_route_ids.view_as(selected_experts),
+        inverse_route_ids=inverse_route_ids,
     )

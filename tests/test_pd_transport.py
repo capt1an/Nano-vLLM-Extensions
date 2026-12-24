@@ -1,10 +1,11 @@
 """Protect lease safety without requiring NIXL or a GPU."""
-from queue import SimpleQueue
 import threading
 import unittest
+from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
-from nanovllm.distributed.kv_transfer import ConnectorOutput, KVTransferParams
+from nanovllm.distributed.kv_transfer import ConnectorOutput, KVLoadTask, KVTransferParams
 from nanovllm.distributed.kv_transfer.nixl import NixlWorkerConnector
 
 
@@ -12,7 +13,6 @@ class LeaseTest(unittest.TestCase):
     def worker(self):
         worker = object.__new__(NixlWorkerConnector)
         worker._lock = threading.Lock()
-        worker._released = SimpleQueue()
         worker._published = {}
         worker._loads = {}
         worker._cancelled = set()
@@ -44,12 +44,20 @@ class LeaseTest(unittest.TestCase):
         worker = self.worker()
         self.acquire(worker)
         self.assertEqual(self.acquire(worker, 'other')['status'], 'error')
-        worker._control(dict(op='release', transfer_id='xfer', reader='other'))
+        reply = worker._control(dict(op='release', transfer_id='xfer', reader='other'))
+        self.assertEqual(reply['status'], 'error')
         self.assertIn('xfer', worker._published)
         worker._control(dict(op='release', transfer_id='xfer', reader='d'))
         self.assertEqual(worker.get_finished().sent, {'xfer'})
         worker._control(dict(op='release', transfer_id='xfer', reader='d'))
         self.assertFalse(worker.get_finished().sent)
+
+    def test_negative_release_ack_is_a_transfer_failure(self):
+        worker = self.worker()
+        worker.config = SimpleNamespace(transfer_timeout=2, engine_id='d')
+        worker._rpc = Mock(return_value=dict(status='error', message='Release from a different reader'))
+        with self.assertRaisesRegex(RuntimeError, 'different reader'):
+            worker._ack(SimpleNamespace(remote=worker._published['xfer']['params']))
 
     def test_unclaimed_blocks_expire_and_mismatch_cannot_claim(self):
         worker = self.worker()
@@ -70,6 +78,25 @@ class LeaseTest(unittest.TestCase):
         self.assertIs(record['handle'], handle)
         self.assertEqual(record['stage'], 'read')
         worker._pool.submit.assert_not_called()
+
+    def test_full_hit_checks_producer_identity_and_acks_without_dma(self):
+        worker = self.worker()
+        worker.info['engine_id'] = 'p'
+        record = worker._published['xfer']
+        params = replace(record['params'], num_tokens=256, prompt_digest='producer')
+        record['params'] = params
+        response = self.acquire(worker)
+        worker._pool = Mock()
+        worker.agent = Mock()
+        task = KVLoadTask('d', params, (3,), num_cached_tokens=256)
+        load = dict(task=replace(task, remote=replace(params, prompt_digest='wrong')), handle=None)
+        with self.assertRaisesRegex(ValueError, 'handoff'):
+            worker._begin_read(load, response)
+        load['task'] = task
+        worker._begin_read(load, response)
+        self.assertEqual(load['stage'], 'ack')
+        worker._pool.submit.assert_called_once_with(worker._ack, task)
+        self.assertFalse(worker.agent.mock_calls)
 
 
 if __name__ == '__main__':

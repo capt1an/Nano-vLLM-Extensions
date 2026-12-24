@@ -27,10 +27,9 @@ class SchedulerConnector(ABC):
     ) -> tuple[int | None, bool]:
         """Query additional remotely available tokens without allocating blocks.
 
-        None means retry later; (0, False) means no load. A positive count
-        with True requires asynchronous loading. This query must not enqueue
-        duplicate tasks when admission is retried. Initial full-prompt PD
-        admission uses num_computed_tokens=0 and exclusive destination blocks.
+        None means retry later. The count excludes locally pinned prefix
+        tokens. A zero count skips data transfer but still needs a release
+        handshake. This query must not enqueue tasks on admission retries.
         """
         raise NotImplementedError
 
@@ -40,8 +39,9 @@ class SchedulerConnector(ABC):
     ) -> None:
         """Queue a load after the scheduler reserves destination blocks.
 
-        Zero external tokens must not enqueue a load. Snapshot block IDs;
-        never retain a mutable block_table alias. The scheduler must mark the
+        Snapshot all block IDs, including the prefix. The first missing token
+        may be inside an exclusively held block. A zero-token task only
+        acknowledges the handoff. The scheduler must mark the
         request WAITING_FOR_REMOTE_KVS before submitting the resulting metadata.
         This method does not change Sequence or BlockManager state itself.
         """

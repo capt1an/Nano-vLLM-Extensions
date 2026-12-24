@@ -10,7 +10,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from queue import SimpleQueue
 import threading
 import time
 from urllib.request import Request, build_opener, ProxyHandler
@@ -21,24 +20,39 @@ from nanovllm.distributed.kv_transfer.base import WorkerConnector
 from nanovllm.distributed.kv_transfer.metadata import ConnectorOutput, KVTransferFailure
 
 
-def block_descriptors(info, blocks, num_tokens):
-    """Ordered K/V, layer, logical-block regions; omit final-block padding."""
-    _, layers, capacity, block_size, heads, dim = info['shape']
+def _validate_table(info, blocks, num_tokens):
+    capacity, block_size = info['shape'][2:4]
     if len(blocks) != (num_tokens + block_size - 1) // block_size:
         raise ValueError("Invalid descriptor block count")
     if len(set(blocks)) != len(blocks) or any(b < 0 or b >= capacity for b in blocks):
         raise ValueError("Invalid descriptor block IDs")
+
+
+def block_descriptors(info, blocks, num_tokens, *, start_token=0):
+    """K/V regions for [start_token, num_tokens) in a full prompt block table."""
+    _validate_table(info, blocks, num_tokens)
+    if type(start_token) is not int or not 0 <= start_token <= num_tokens:
+        raise ValueError("Invalid descriptor start token")
+    _, layers, capacity, block_size, heads, dim = info['shape']
     token_bytes = heads * dim * info['itemsize']
+    first, offset = divmod(start_token, block_size)
     descriptors = []
+    if start_token == num_tokens:
+        return descriptors
     for region in range(2 * layers):
-        for logical, block in enumerate(blocks):
-            count = min(block_size, num_tokens - logical * block_size)
-            address = info['address'] + (region * capacity + block) * block_size * token_bytes
-            descriptors.append((address, count * token_bytes, info['device']))
+        for logical in range(first, len(blocks)):
+            lo = offset if logical == first else 0
+            hi = min(block_size, num_tokens - logical * block_size)
+            slot = (region * capacity + blocks[logical]) * block_size + lo
+            descriptors.append((info['address'] + slot * token_bytes, (hi - lo) * token_bytes, info['device']))
     return descriptors
 
 
 class NixlWorkerConnector(WorkerConnector):
+    # Optional benchmark callback (request_id, event, payload bytes). All
+    # observations are on the progress thread, with no extra GPU barriers.
+    read_observer = None
+
     def __init__(self, config, model_id):
         super().__init__(config)
         from nixl._api import nixl_agent, nixl_agent_config
@@ -49,7 +63,6 @@ class NixlWorkerConnector(WorkerConnector):
         self.info = None
         self._published = {}
         self._lock = threading.Lock()
-        self._released = SimpleQueue()
         self._loads = {}
         self._cancelled = set()
         self._agents = {}
@@ -106,10 +119,12 @@ class NixlWorkerConnector(WorkerConnector):
         with self._lock:
             record = self._published.get(key)
             if message['op'] == 'release':
-                if record and record['reader'] == reader:
-                    record['released'] = True
-                    self._released.put(key)
-                return {'status': 'ok'}  # Idempotent after removal.
+                if record is None or record['reader'] is None:
+                    return {'status': 'ok'}  # No outstanding lease.
+                if record['reader'] != reader:
+                    return {'status': 'error', 'message': 'Release from a different reader'}
+                record['released'] = True
+                return {'status': 'ok'}
             if message['op'] != 'acquire':
                 raise ValueError("Unknown operation")
             if record is None:
@@ -158,8 +173,10 @@ class NixlWorkerConnector(WorkerConnector):
         deadline = time.monotonic() + self.config.transfer_timeout
         while time.monotonic() < deadline:
             try:
-                self._rpc(task.remote, dict(op='release', transfer_id=task.remote.transfer_id,
-                                           reader=self.config.engine_id))
+                reply = self._rpc(task.remote, dict(op='release', transfer_id=task.remote.transfer_id,
+                                                    reader=self.config.engine_id))
+                if reply.get('status') != 'ok':
+                    raise RuntimeError(reply.get('message', 'Remote KV release was rejected'))
                 return
             except (OSError, ValueError):
                 time.sleep(0.02)
@@ -172,7 +189,7 @@ class NixlWorkerConnector(WorkerConnector):
                 raise ValueError("Cannot publish another engine's KV")
             # Request-granularity fence, no layer overlap in this implementation.
             torch.cuda.synchronize(self.cache.device)
-            block_descriptors(self.info, params.remote_block_ids, params.num_tokens)
+            _validate_table(self.info, params.remote_block_ids, params.num_tokens)
             with self._lock:
                 if params.transfer_id in self._published:
                     raise ValueError("Duplicate published transfer")
@@ -184,7 +201,9 @@ class NixlWorkerConnector(WorkerConnector):
             key = task.remote.transfer_id
             if key in self._loads:
                 raise ValueError("Duplicate load transfer")
-            block_descriptors(self.info, task.local_block_ids, task.remote.num_tokens)
+            if task.remote.block_size != self.info['shape'][3]:
+                raise ValueError("Handoff block size differs from local KV layout")
+            _validate_table(self.info, task.local_block_ids, task.remote.num_tokens)
             self._loads[key] = dict(task=task, future=self._pool.submit(self._acquire, task),
                                     handle=None, stage='acquire', error=None,
                                     deadline=time.monotonic() + self.config.transfer_timeout)
@@ -202,15 +221,27 @@ class NixlWorkerConnector(WorkerConnector):
                 or self._signature(remote_info) != self._signature(self.info)
                 or tuple(params['remote_block_ids']) != task.remote.remote_block_ids
                 or params['num_tokens'] != task.remote.num_tokens
+                or params['block_size'] != task.remote.block_size
+                or params.get('prompt_digest') != task.remote.prompt_digest
                 or params['transfer_id'] != task.remote.transfer_id):
             raise ValueError("Remote handoff differs from scheduled transfer")
+        # Validate the lease even on a full local hit, then release it without
+        # importing an agent or submitting an empty NIXL READ.
+        count = task.num_transfer_tokens
+        if self.read_observer:
+            self.read_observer(task.request_id, 'acquired', 0)
+        if not count:
+            self._finish_read(record)
+            return
+        total = task.remote.num_tokens
+        start = task.num_cached_tokens
         engine_id = remote_info['engine_id']
         if engine_id not in self._agents:
             self._agents[engine_id] = self.agent.add_remote_agent(base64.b64decode(remote_info['agent']))
-        local = self.agent.get_xfer_descs(
-            block_descriptors(self.info, task.local_block_ids, task.remote.num_tokens), 'VRAM')
+        regions = block_descriptors(self.info, task.local_block_ids, total, start_token=start)
+        local = self.agent.get_xfer_descs(regions, 'VRAM')
         remote = self.agent.get_xfer_descs(
-            block_descriptors(remote_info, task.remote.remote_block_ids, task.remote.num_tokens), 'VRAM')
+            block_descriptors(remote_info, task.remote.remote_block_ids, total, start_token=start), 'VRAM')
         handle = self.agent.initialize_xfer('READ', local, remote, self._agents[engine_id])
         record['handle'] = handle
         # CUDA Graph's previous replay must not still read destination storage.
@@ -218,6 +249,8 @@ class NixlWorkerConnector(WorkerConnector):
         if self.agent.transfer(handle) == 'ERR':
             raise RuntimeError("NIXL READ submission failed")
         record['stage'] = 'read'
+        if self.read_observer:
+            self.read_observer(task.request_id, 'read_submitted', sum(r[1] for r in regions))
         record['deadline'] = time.monotonic() + self.config.transfer_timeout
 
     def _finish_read(self, record):
@@ -245,8 +278,6 @@ class NixlWorkerConnector(WorkerConnector):
                     else:
                         self._events.sent.add(key)
                     self._cancelled.discard(key)
-        while not self._released.empty():
-            self._released.get()
         for key, record in list(self._loads.items()):
             try:
                 if record['stage'] == 'acquire':
@@ -267,6 +298,8 @@ class NixlWorkerConnector(WorkerConnector):
                         record['error'] = 'NIXL READ timed out'
                     if status == 'PROC' and not record['error'] and key not in self._cancelled:
                         continue
+                    if self.read_observer:
+                        self.read_observer(record['task'].request_id, 'read_finished', 0)
                     self._finish_read(record)
                 if record['stage'] == 'ack' and record['future'].done():
                     record['future'].result()

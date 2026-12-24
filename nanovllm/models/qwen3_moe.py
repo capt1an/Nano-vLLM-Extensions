@@ -1,4 +1,4 @@
-"""Correctness-first Qwen3-MoE implementation for tensor/expert parallelism.
+"""Qwen3-MoE inference for tensor and expert parallel deployments.
 
 The target checkpoint is Qwen/Qwen3-30B-A3B-Instruct-2507.  Its relevant
 configuration is:
@@ -77,11 +77,7 @@ class Qwen3MoeExpertMLP(nn.Module):
 
 
 class Qwen3MoeSparseMoeBlock(nn.Module):
-    """Readable correctness-first MoE block.
-
-    The router is replicated. EP ranks own disjoint complete experts and sum
-    their partial token outputs once at the end of the block.
-    """
+    """Replicated routing, local expert GEMMs, then one reduction per block."""
 
     def __init__(self, config: Qwen3MoeConfig):
         super().__init__()
@@ -92,7 +88,6 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         self.use_ep = is_expert_parallel_enabled()
         self.ep_rank = get_expert_parallel_rank()
         self.ep_size = get_expert_parallel_world_size()
-        self.ep_group = get_expert_parallel_group()
         self.first_expert_id, self.last_expert_id = get_local_expert_range(
             self.num_experts,
             self.ep_rank,
@@ -109,37 +104,54 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         )
 
         expert_cls = Qwen3MoeExpertMLP if self.use_ep else Qwen3MLP
+        self.reduce_group = get_expert_parallel_group() if self.use_ep else self.gate.tp_group
+        self.reduce_size = self.ep_size if self.use_ep else self.gate.tp_size
+        intermediate = config.moe_intermediate_size
+        if not self.use_ep:
+            if intermediate % self.gate.tp_size:
+                raise ValueError("moe_intermediate_size must be divisible by TP size")
+            intermediate //= self.gate.tp_size
+        count = self.last_expert_id - self.first_expert_id
+        self.register_buffer("grouped_gate_up", torch.empty(count, 2 * intermediate, self.hidden_size),
+                             persistent=False)
+        self.register_buffer("grouped_down", torch.empty(count, self.hidden_size, intermediate),
+                             persistent=False)
         # Global ids are kept as ModuleDict keys so local parameter names still
         # match checkpoint paths such as ``mlp.experts.64.gate_proj.weight``.
-        self.experts = nn.ModuleDict({
-            str(expert_id): expert_cls(
+        # Bind each new parameter immediately. This avoids staging a second
+        # copy of all local experts before loading the checkpoint.
+        self.experts = nn.ModuleDict()
+        for local_id, expert_id in enumerate(range(self.first_expert_id, self.last_expert_id)):
+            expert = expert_cls(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.moe_intermediate_size,
                 hidden_act=config.hidden_act,
             )
-            for expert_id in range(self.first_expert_id, self.last_expert_id)
-        })
-        if self.use_ep:
-            # 仅初始化时打包；forward 不复制权重。buffer 不增加 state_dict 键。
-            self.register_buffer("grouped_gate_up", torch.stack([
-                expert.gate_up_proj.weight.detach() for expert in self.experts.values()
-            ]), persistent=False)
-            self.register_buffer("grouped_down", torch.stack([
-                expert.down_proj.weight.detach() for expert in self.experts.values()
-            ]), persistent=False)
-            self._bind_grouped_weights()
+            self._bind_expert_weights(expert, local_id)
+            self.experts[str(expert_id)] = expert
+        self.register_load_state_dict_post_hook(self._restore_packed_weights)
 
-    def _bind_grouped_weights(self):
-        # 保留原 checkpoint 参数名和 weight_loader，但参数直接引用连续专家缓冲区。
-        for local_id, expert in enumerate(self.experts.values()):
-            expert.gate_up_proj.weight.data = self.grouped_gate_up[local_id]
-            expert.down_proj.weight.data = self.grouped_down[local_id]
+    def _bind_expert_weights(self, expert, local_id):
+        expert.gate_up_proj.weight.data = self.grouped_gate_up[local_id]
+        expert.down_proj.weight.data = self.grouped_down[local_id]
+
+    def _restore_packed_weights(self, module, incompatible_keys):
+        # load_state_dict(assign=True) replaces Parameter objects. Repack only
+        # when the assigned tensors no longer alias the inference buffers.
+        for name, packed_name in (("gate_up_proj", "grouped_gate_up"), ("down_proj", "grouped_down")):
+            projections = [getattr(expert, name) for expert in self.experts.values()]
+            packed = getattr(self, packed_name)
+            if any(not proj.weight.is_set_to(packed[i]) for i, proj in enumerate(projections)):
+                packed = torch.stack([proj.weight.detach() for proj in projections])
+                setattr(self, packed_name, packed)
+                for i, proj in enumerate(projections):
+                    proj.weight.data = packed[i]
+                    proj.weight.weight_loader = proj.weight_loader
 
     def _apply(self, fn, recurse=True):
         result = super()._apply(fn, recurse=recurse)
-        if self.use_ep:
-            # .to() / dtype 转换后重新建立参数与缓冲区的共享存储。
-            self._bind_grouped_weights()
+        for local_id, expert in enumerate(self.experts.values()):
+            self._bind_expert_weights(expert, local_id)
         return result
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -162,17 +174,10 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
         routing_weights = routing_weights.to(hidden_states.dtype)
 
-        if self.use_ep:
-            return self._forward_expert_parallel(
-                hidden_states,
-                routing_weights,
-                selected_experts,
-            )
-        return self._forward_tensor_parallel(
-            hidden_states,
-            routing_weights,
-            selected_experts,
-        )
+        if not self.use_ep and (not hidden_states.is_cuda or self.num_experts > 1024
+                                or hidden_states.dtype not in (torch.float16, torch.bfloat16, torch.float32)):
+            return self._forward_tensor_parallel(hidden_states, routing_weights, selected_experts)
+        return self._forward_grouped(hidden_states.contiguous(), routing_weights, selected_experts)
 
     def _forward_tensor_parallel(
         self,
@@ -180,7 +185,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         routing_weights: torch.Tensor,
         selected_experts: torch.Tensor,
     ) -> torch.Tensor:
-        """Preserve the original TP=2, EP=1 reference implementation."""
+        """PyTorch fallback for inputs outside the grouped CUDA kernel's domain."""
         T, K = selected_experts.shape
         tokenids = torch.arange(T, device=hidden_states.device).repeat_interleave(K)
         expertids = selected_experts.reshape(-1)
@@ -207,13 +212,18 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
 
         return (unpermuted_output * routing_weights.unsqueeze(-1)).sum(dim=1)
 
-    def _forward_expert_parallel(
+    def _forward_grouped(
         self,
         hidden_states: torch.Tensor,
         routing_weights: torch.Tensor,
         selected_experts: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute local expert contributions and combine them over EP ranks."""
+        """Combine local expert contributions before communicating [tokens, hidden].
+
+        TP shards the SwiGLU intermediate channels. The down projection is
+        linear, so its rank sum commutes with the weighted sum over experts.
+        EP uses the same operation with complete experts on disjoint ranks.
+        """
         # 容量模式无需 .item()；有效路由数和专家桶边界始终保留在 GPU。
         routing_plan = counting_sort_moe_routes(
             selected_experts,
@@ -228,8 +238,9 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         )
 
         # 各 rank 持有同一批 token，分别计算各自专家的贡献，最后跨 rank 求和。
-        # 即使本 rank 没有本地路由，也必须参与 all_reduce。
-        dist.all_reduce(local_output, group=self.ep_group)
+        # Every rank participates, including EP ranks with zero local routes.
+        if self.reduce_size > 1:
+            dist.all_reduce(local_output, group=self.reduce_group)
         return local_output
 
 

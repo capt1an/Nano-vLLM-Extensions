@@ -22,6 +22,11 @@ class PDConfig:
     host: str = "127.0.0.1"
     port: int = 5600
     transfer_timeout: float = 60.0
+    enable_prefix_caching: bool = True
+    # D can reuse prior generations in subsequent prompts.
+    enable_decode_history_caching: bool = True
+    # Disable to restrict D history hits to complete blocks.
+    enable_partial_block_reuse: bool = True
 
     def __post_init__(self):
         object.__setattr__(self, "role", PDRole(self.role))

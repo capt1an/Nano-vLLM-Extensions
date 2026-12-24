@@ -1,3 +1,4 @@
+import json
 import os
 from glob import glob
 import torch
@@ -16,7 +17,18 @@ def load_model(model: nn.Module, path: str):
 
     packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
     is_weight_local = getattr(model, "is_weight_local", None)
-    for file in glob(os.path.join(path, "*.safetensors")):
+    files = sorted(glob(os.path.join(path, "*.safetensors")))
+    index_path = os.path.join(path, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        with open(index_path) as index:
+            shards = set(json.load(index)["weight_map"].values())
+        missing = shards.difference(os.path.basename(file) for file in files if os.path.isfile(file))
+        if missing:
+            raise FileNotFoundError(f"Missing checkpoint shards in {path}: {sorted(missing)}")
+        files = [file for file in files if os.path.basename(file) in shards]
+    if not files:
+        raise FileNotFoundError(f"No safetensors model weights in {path}")
+    for file in files:
         with safe_open(file, "pt", "cpu") as f:
             for weight_name in f.keys():
                 # EP ranks do not instantiate remote experts. Check ownership

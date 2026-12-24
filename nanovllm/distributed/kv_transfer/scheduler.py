@@ -4,7 +4,7 @@ from uuid import uuid4
 from nanovllm.distributed.kv_transfer.base import SchedulerConnector
 from nanovllm.distributed.kv_transfer.config import PDRole
 from nanovllm.distributed.kv_transfer.metadata import (
-    ConnectorMetadata, KVLoadTask, KVTransferParams,
+    ConnectorMetadata, KVLoadTask, KVTransferParams, prompt_digest,
 )
 
 
@@ -22,13 +22,13 @@ class PullSchedulerConnector(SchedulerConnector):
         return count, count > 0
 
     def update_state_after_alloc(self, seq, block_ids, num_external_tokens):
-        if not num_external_tokens:
-            return
         params = seq.kv_transfer_params
         if params.transfer_id in self.pending:
             raise ValueError("Transfer attempt already admitted")
+        task = KVLoadTask(seq.request_id, params, block_ids,
+                          num_cached_tokens=params.num_tokens - num_external_tokens)
         self.pending[params.transfer_id] = seq.request_id
-        self._commands.loads.append(KVLoadTask(seq.request_id, params, block_ids))
+        self._commands.loads.append(task)
 
     def build_connector_meta(self, output):
         commands, self._commands = self._commands, ConnectorMetadata()
@@ -42,6 +42,7 @@ class PullSchedulerConnector(SchedulerConnector):
             remote_request_id=seq.request_id, remote_host=self.config.host,
             remote_port=self.config.port, remote_block_ids=block_ids,
             num_tokens=seq.num_prompt_tokens, block_size=seq.block_size,
+            prompt_digest=prompt_digest(seq.token_ids),
         )
         self.pending[params.transfer_id] = seq.request_id
         self._commands.sends.append(params)

@@ -21,9 +21,7 @@ class RMSNorm(nn.Module):
         orig_dtype = x.dtype
         x = x.float()
         var = x.pow(2).mean(dim=-1, keepdim=True)
-        x.mul_(torch.rsqrt(var + self.eps))
-        x = x.to(orig_dtype).mul_(self.weight)
-        return x
+        return (x * torch.rsqrt(var + self.eps)).to(orig_dtype) * self.weight
 
     @torch.compile
     def add_rms_forward(
@@ -32,12 +30,11 @@ class RMSNorm(nn.Module):
         residual: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         orig_dtype = x.dtype
-        x = x.float().add_(residual.float())
+        x = x.float() + residual.float()
         residual = x.to(orig_dtype)
         var = x.pow(2).mean(dim=-1, keepdim=True)
-        x.mul_(torch.rsqrt(var + self.eps))
-        x = x.to(orig_dtype).mul_(self.weight)
-        return x, residual
+        normalized = (x * torch.rsqrt(var + self.eps)).to(orig_dtype) * self.weight
+        return normalized, residual
 
     def forward(
         self,

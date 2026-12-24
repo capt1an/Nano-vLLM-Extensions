@@ -1,11 +1,17 @@
 """CPU-only control messages; no tensors, pointers or transport handles.
 
-The initial contract transfers a full prompt between identical KV layouts,
-with TP=1 and exclusively allocated destination blocks. Block IDs are ordered
-by logical token position. The worker owns handles and in-flight state across
-steps; clearing a ConnectorMetadata does not cancel its transfers.
+Both tables cover the full prompt in logical order. D selects the suffix
+to import into private blocks after looking up its own cached prefix.
 """
 from dataclasses import dataclass, field
+from hashlib import blake2b
+
+import numpy as np
+
+
+def prompt_digest(token_ids: list[int]) -> str:
+    """Bind a handoff to the token sequence used as D's prefix cache key."""
+    return blake2b(np.asarray(token_ids, dtype="<i8"), digest_size=16).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +32,7 @@ class KVTransferParams:
     remote_block_ids: tuple[int, ...]
     num_tokens: int
     block_size: int
+    prompt_digest: str | None = None  # Legacy handoffs require a private full import.
 
     def __post_init__(self):
         object.__setattr__(self, "remote_block_ids", tuple(self.remote_block_ids))
@@ -51,16 +58,23 @@ def _validate_blocks(block_ids, num_tokens, block_size):
 
 @dataclass(frozen=True, slots=True)
 class KVLoadTask:
-    """D-side destination allocation paired with the P-side handoff."""
+    """A full local hit still requires an acquire/release, with no KV READ."""
     request_id: str
     remote: KVTransferParams
     local_block_ids: tuple[int, ...]
+    num_cached_tokens: int = 0
 
     def __post_init__(self):
         object.__setattr__(self, "local_block_ids", tuple(self.local_block_ids))
         if not self.request_id.strip():
             raise ValueError("request_id must be nonempty")
         _validate_blocks(self.local_block_ids, self.remote.num_tokens, self.remote.block_size)
+        if type(self.num_cached_tokens) is not int or not 0 <= self.num_cached_tokens <= self.remote.num_tokens:
+            raise ValueError("Cached prefix must be an integer token count within the prompt")
+
+    @property
+    def num_transfer_tokens(self) -> int:
+        return self.remote.num_tokens - self.num_cached_tokens
 
 
 @dataclass

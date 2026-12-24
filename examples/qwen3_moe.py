@@ -17,6 +17,7 @@ def main():
     parser.add_argument("--prompt", default="请用三句话解释什么是混合专家（MoE）模型。")
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--cuda-graph", action="store_true", help="Capture and replay decode batches")
     parser.add_argument(
         "--enable-expert-parallel",
         action="store_true",
@@ -59,14 +60,14 @@ def main():
         parser.error("prompt token 数 + --max-tokens 不能超过本示例的 1024 token 上限")
 
     ep_mode = "EP=2" if args.enable_expert_parallel else "EP 未启用"
-    print(f"输入 {len(prompt_ids)} tokens；TP=2，{ep_mode}，CUDA Graph 关闭", flush=True)
+    print(f"输入 {len(prompt_ids)} tokens，TP=2，{ep_mode}，CUDA Graph {'开启' if args.cuda_graph else '关闭'}", flush=True)
     print("开始加载权重和 warmup（首次 torch.compile 可能较慢）……", flush=True)
     start = perf_counter()
     llm = LLM(
         args.model,
         tensor_parallel_size=2,
         enable_expert_parallel=args.enable_expert_parallel,
-        enforce_eager=True,
+        enforce_eager=not args.cuda_graph,
         max_model_len=max_model_len,
         max_num_batched_tokens=1024,
         max_num_seqs=1,

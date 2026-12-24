@@ -158,6 +158,13 @@ class PDSchedulerTest(unittest.TestCase):
         self.assertEqual(src[0][0], 1000 + 3 * 16)
         self.assertEqual(src[2][0], 1000 + (10 + 3) * 16)
         self.assertEqual(dst[2][0], 8000 + (20 + 11) * 16)
+        for info, blocks, full in ((source, (3, 7), src), (target, (11, 2), dst)):
+            suffix = block_descriptors(info, blocks, 5, start_token=3)
+            self.assertEqual(suffix[1::2], full[1::2])
+            self.assertEqual(suffix[::2], [(addr + 12, 4, dev) for addr, _, dev in full[::2]])
+            self.assertEqual(block_descriptors(info, blocks, 5, start_token=5), [])
+            with self.assertRaises(ValueError):
+                block_descriptors(info, blocks, 5, start_token=6)
         with self.assertRaises(ValueError):
             block_descriptors(source, (10, 1), 5)
 

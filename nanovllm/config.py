@@ -1,4 +1,3 @@
-import os
 from dataclasses import dataclass
 from transformers import AutoConfig
 from nanovllm.distributed.kv_transfer.config import PDConfig
@@ -24,6 +23,8 @@ class Config:
     pd_config: PDConfig | None = None
     distributed_init_method: str = "tcp://localhost:8767"
     worker_shm_name: str = "nanovllm"
+    # Continuous batching may admit the next request when the FIFO head lacks KV.
+    max_kv_bypasses: int = 1
 
     def __post_init__(self):
         if self.pd_config is not None:
@@ -31,10 +32,12 @@ class Config:
                 raise TypeError("pd_config must be a PDConfig")
             if self.tensor_parallel_size != 1 or self.enable_expert_parallel:
                 raise ValueError("PD initially requires TP=1 and no EP")
-            if self.max_num_seqs <= 0 or self.max_num_batched_tokens <= 0:
-                raise ValueError("PD sequence and token budgets must be positive")
-        # assert os.path.isdir(self.model)
-        assert self.kvcache_block_size % 256 == 0
+        if min(self.max_num_seqs, self.max_num_batched_tokens, self.max_model_len) <= 0:
+            raise ValueError("Sequence, token and context budgets must be positive")
+        if self.max_kv_bypasses < 0:
+            raise ValueError("max_kv_bypasses must be nonnegative")
+        if self.kvcache_block_size <= 0 or self.kvcache_block_size % 256:
+            raise ValueError("kvcache_block_size must be a positive multiple of 256")
         assert 1 <= self.tensor_parallel_size <= 8
         self.hf_config = AutoConfig.from_pretrained(self.model)
         quant = getattr(self.hf_config, "quantization_config", None)

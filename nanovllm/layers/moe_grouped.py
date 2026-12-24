@@ -103,10 +103,11 @@ def grouped_moe(hidden_states, routing_weights, plan: MoERoutingPlan, gate_up_we
     gate_up = hidden_states.new_empty((capacity, 2 * intermediate))
     activated = hidden_states.new_empty((capacity, intermediate))
     expert_output = hidden_states.new_empty((capacity, hidden))
-    # sum(ceil(count_e/BM)) <= ceil(capacity/BM) + E - 1。
-    # 多余 CTA 在 GPU 上退出，不需要将实际任务数读回主机。
     bm, bn, bk = 16, 64, 32
-    m_tiles = triton.cdiv(capacity, bm) + experts - 1
+    # One route buys the first tile of an active expert; each further tile
+    # needs BM more routes. This bound is tight even at single-token decode.
+    active = min(capacity, experts)
+    m_tiles = active + (capacity - active) // bm
     for x, w, y, n, k, gather in (
         (hidden_states, gate_up_weight, gate_up, 2 * intermediate, hidden, True),
         (activated, down_weight, expert_output, hidden, intermediate, False),
