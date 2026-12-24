@@ -1,10 +1,11 @@
 """Protect lease safety without requiring NIXL or a GPU."""
 import threading
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from nanovllm.distributed.kv_transfer import ConnectorOutput, KVTransferParams
+from nanovllm.distributed.kv_transfer import ConnectorOutput, KVLoadTask, KVTransferParams
 from nanovllm.distributed.kv_transfer.nixl import NixlWorkerConnector
 
 
@@ -77,6 +78,25 @@ class LeaseTest(unittest.TestCase):
         self.assertIs(record['handle'], handle)
         self.assertEqual(record['stage'], 'read')
         worker._pool.submit.assert_not_called()
+
+    def test_full_hit_checks_producer_identity_and_acks_without_dma(self):
+        worker = self.worker()
+        worker.info['engine_id'] = 'p'
+        record = worker._published['xfer']
+        params = replace(record['params'], num_tokens=256, prompt_digest='producer')
+        record['params'] = params
+        response = self.acquire(worker)
+        worker._pool = Mock()
+        worker.agent = Mock()
+        task = KVLoadTask('d', params, (3,), num_cached_tokens=256)
+        load = dict(task=replace(task, remote=replace(params, prompt_digest='wrong')), handle=None)
+        with self.assertRaisesRegex(ValueError, 'handoff'):
+            worker._begin_read(load, response)
+        load['task'] = task
+        worker._begin_read(load, response)
+        self.assertEqual(load['stage'], 'ack')
+        worker._pool.submit.assert_called_once_with(worker._ack, task)
+        self.assertFalse(worker.agent.mock_calls)
 
 
 if __name__ == '__main__':

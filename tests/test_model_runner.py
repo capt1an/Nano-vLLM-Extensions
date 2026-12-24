@@ -9,6 +9,9 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 
 from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.engine.sequence import SchedulerOutput, Sequence
+from nanovllm.distributed.kv_transfer import KVTransferParams, PDConfig
+from nanovllm.distributed.kv_transfer.metadata import prompt_digest
 from nanovllm.distributed import initialize_model_parallel, destroy_model_parallel
 from nanovllm.layers.attention import store_kvcache
 from nanovllm.layers.layernorm import RMSNorm
@@ -52,6 +55,36 @@ def cache_capacity_worker(rank, rendezvous):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class RunnerTest(unittest.TestCase):
+    def test_pd_replay_skips_shared_kv_writes_in_a_mixed_batch(self):
+        self.addCleanup(reset_context)
+        runner = object.__new__(ModelRunner)
+        runner.block_size = 256
+        runner.config = SimpleNamespace(pd_config=PDConfig('decode'))
+        tokens = list(range(256))
+        remote = KVTransferParams('x', 'p', 'request', 'localhost', 5600, (1,), 256, 256,
+                                  prompt_digest(tokens))
+        replay = Sequence(tokens, kv_transfer_params=remote, block_size=256)
+        replay.block_table = [3]
+        replay.num_cached_tokens = 255
+        replay.num_scheduled_tokens = 1
+        short = tokens[:73]
+        remote_short = KVTransferParams('y', 'p', 'short', 'localhost', 5600, (2,), 73, 256,
+                                        prompt_digest(short))
+        tail = Sequence(short, kv_transfer_params=remote_short, block_size=256)
+        tail.block_table = [4]
+        tail.num_cached_tokens = 72
+        tail.num_scheduled_tokens = 1
+        decode = Sequence(tokens, block_size=256)
+        decode.append_token(42)
+        decode.num_cached_tokens = 256
+        decode.block_table = [3, 5]
+        decode.num_scheduled_tokens = 1
+        ids, pos = runner.prepare_inputs(SchedulerOutput([replay, tail, decode], 2, 2))
+        self.assertEqual(ids.tolist(), [255, 72, 42])
+        self.assertEqual(pos.tolist(), [255, 72, 256])
+        self.assertEqual(get_context().slot_mapping.tolist(), [-1, -1, 5 * 256])
+        self.assertEqual(get_context().prefill_block_tables.tolist(), [[3], [4]])
+
     @unittest.skipUnless(torch.cuda.device_count() >= 2, "Two CUDA devices required")
     def test_tp_allocates_the_smallest_rank_capacity(self):
         with tempfile.TemporaryDirectory() as directory:
